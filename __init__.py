@@ -49,7 +49,7 @@ class BeatMagiMigration:
         summary = (
             text
             if result["dryRun"]
-            else "MAGI-2.5 coming soon. MAGI-2 baseline recorded."
+            else "MAGI-2 baseline recorded."
         )
         return {"ui": {"text": [summary]}, "result": (text,)}
 
