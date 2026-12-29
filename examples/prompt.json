@@ -1,0 +1,11 @@
+{
+  "1": {
+    "class_type": "BeatMagiMigration",
+    "inputs": {
+      "prompt": "Paper boat under a stone bridge, rain falling.",
+      "baseline_seconds": 8,
+      "approve_paid_baseline": false,
+      "request_id": ""
+    }
+  }
+}
