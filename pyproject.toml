@@ -1,11 +1,15 @@
 [project]
 name = "comfyui-magi-2-5"
-version = "0.1.0"
-description = "MAGI-2.5 API preview | ComfyUI custom node for migration planning on BeatAPI. Compare readiness with MAGI-2."
+version = "0.2.0"
+description = "MAGI-2.5 ComfyUI custom node for offline request planning and approved 4-30s 1080p synced-audio video generation."
 requires-python = ">=3.10"
 license = {file = "LICENSE"}
 dependencies = []
 
 [project.urls]
 Homepage = "https://beatapi.io/magi-2-5-api"
+Documentation = "https://beatapi.io/docs/api-reference/video-api/magi-2-5-beta"
+Pricing = "https://beatapi.io/pricing"
+"Prompt Gallery" = "https://beatapi.io/magi-2-5-prompts"
 Repository = "https://github.com/BeatAPI/comfyui-magi-2-5"
+Issues = "https://github.com/BeatAPI/comfyui-magi-2-5/issues"

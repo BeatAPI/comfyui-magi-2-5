@@ -1,3 +1,9 @@
+"""[INPUT]: 节点、示例图、模拟 HTTPS 和本地套接字对。
+[OUTPUT]: 离线验证请求、单次许可、错误脱敏与超时。
+[POS]: 覆盖工作流到客户端的付费边界。
+[PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+"""
+
 import socket, threading, time
 from types import SimpleNamespace
 import sys, importlib.util, os
@@ -32,7 +38,7 @@ def response(status, body):
 
 
 opts = dict(
-    confirm_paid=True, api_key="offline-marker", request_id="test-request-id-123"
+    confirm_beta_paid=True, api_key="offline-marker", request_id="test-request-id-123"
 )
 done = task("succeeded", output={"url": "https://media.beatapi.io/demo.mp4"})
 
@@ -43,36 +49,77 @@ class ClientTests(unittest.TestCase):
         self.conn = self.net.start().return_value
         self.addCleanup(self.net.stop)
 
-    def test_migration(self):
-        draft = c.plan("boat")
-        self.assertEqual(draft["brief"], draft["baseline"]["request"]["prompt"])
-        self.conn.request.assert_not_called()
-        self.conn.getresponse.side_effect = [response(201, done), response(200, done)]
-        paid = c.compare("boat", **opts)
-        resumed = c.poll("task_demo", api_key="offline")
-        for result in (draft, paid, resumed):
-            self.assertEqual(
-                set(result["target"]), {"name", "status", "verifyBeforeMigration"}
-            )
-            self.assertEqual(result["target"]["name"], "MAGI-2.5")
-            self.assertEqual(result["target"]["status"], "coming_soon")
-            self.assertEqual(result["baseline"]["model"], c.MODEL)
+    def test_plan(self):
+        self.assertEqual(c.MODEL, "magi-2.5-beta")
         self.assertEqual(
-            [item.args[0] for item in self.conn.request.call_args_list], ["POST", "GET"]
+            c.plan("boat"),
+            {
+                "dryRun": True,
+                "request": dict(
+                    model=c.MODEL,
+                    prompt="boat",
+                    duration=5,
+                    aspect_ratio="16:9",
+                    resolution="1080p",
+                    generate_audio=True,
+                ),
+            },
         )
-        body = json.loads(self.conn.request.call_args_list[0].args[2])
-        self.assertEqual(body, draft["baseline"]["request"])
+        for field, limit in c.REFERENCE_LIMITS.items():
+            urls = ["https://media.example.com/a"] * limit
+            req = c.plan("x" * 15000, 30, aspect_ratio="21:9", **{field: urls})
+            urls.append(urls[0])
+            self.assertEqual(len(req["request"][field]), limit)
+            for invalid in ([], urls, "https://example.com"):
+                with self.assertRaises(c.MagiError):
+                    c.plan("x", **{field: invalid})
+        self.conn.request.assert_not_called()
+
+    def test_invalid_settings(self):
+        for kwargs in (
+            dict(aspect_ratio="2:1"),
+            dict(resolution="720p"),
+            dict(generate_audio=False),
+            dict(generate_audio=1),
+            dict(frame="a"),
+        ):
+            with self.assertRaises(c.MagiError):
+                c.plan("boat", **kwargs)
+        for url in (
+            "http://example.org",
+            "https://a:b@example.org",
+            "https://@example.org",
+            "https://example.org:99999",
+            "https://example.org/\x00",
+            "https://example.org/\n",
+            "https://127.0.0.1",
+            "https://10.0.0.1",
+            "https://[::1]",
+            "https://localhost",
+            "https://127.1",
+            "https://bad..org",
+        ):
+            with self.assertRaises(c.MagiError):
+                c.plan("boat", reference_videos=[url])
+        self.conn.request.assert_not_called()
 
     def test_preview(self):
         for flag in [1, None, False, "true"]:
-            self.assertTrue(c.compare("boat", confirm_paid=flag)["dryRun"])
-        for text, d in [(" ", 8), ("x", 3), ("x", 31), ("x", 4.5)]:
+            self.assertTrue(c.generate("boat", confirm_beta_paid=flag)["dryRun"])
+        for text, d in [
+            ("\ud800", 4),
+            ("x" * 15001, 4),
+            (" ", 8),
+            ("x", 3),
+            ("x", 31),
+            ("x", 4.5),
+        ]:
             with self.assertRaises(c.MagiError):
                 c.plan(text, d)
         with self.assertRaises(c.MagiError):
             c.poll("../bad", api_key="offline")
         with self.assertRaises(c.MagiError):
-            c.compare("boat", confirm_paid=True)
+            c.generate("boat", confirm_beta_paid=True)
         self.conn.request.assert_not_called()
 
     @patch.object(c.time, "sleep")
@@ -82,15 +129,13 @@ class ClientTests(unittest.TestCase):
             response(200, done),
         ]
         self.assertEqual(
-            c.compare("boat", **opts)["baseline"]["task"]["url"],
+            c.generate("boat", **opts)["task"]["url"],
             done["data"]["output"]["url"],
         )
         sleep.assert_called_once_with(3)
         send, get = self.conn.request.call_args_list
         self.assertEqual(send.args[:2], ("POST", "/v1/videos/tasks"))
-        self.assertEqual(
-            json.loads(send.args[2]), c.plan("boat")["baseline"]["request"]
-        )
+        self.assertEqual(json.loads(send.args[2]), c.plan("boat")["request"])
         self.assertEqual(send.args[3]["Idempotency-Key"], opts["request_id"])
         self.assertEqual(get.args, ("GET", "/v1/tasks/task_demo"))
 
@@ -118,37 +163,83 @@ class ClientTests(unittest.TestCase):
         for code in [302, 401, 402, 409, 429, 503]:
             self.conn.getresponse.return_value = response(code, {})
             with self.assertRaisesRegex(c.MagiError, str(code)):
-                c.compare("boat", **opts)
+                c.generate("boat", **opts)
         self.conn.getresponse.side_effect = OSError(opts["api_key"])
-        with self.assertRaisesRegex(c.MagiError, "Transport"):
-            c.compare("boat", **opts)
+        with self.assertRaisesRegex(c.MagiError, "Transport") as error:
+            c.generate("boat", **opts)
+
+        self.assertNotIn(opts["api_key"], str(error.exception))
 
     def test_graph(self):
         node = json.loads((root / "examples/prompt.json").read_text())["1"]
+        self.assertEqual(node["class_type"], "BeatMagiBeta")
         instance = mod.NODE_CLASS_MAPPINGS[node["class_type"]]()
-        self.assertTrue(
-            json.loads(instance.compare_migration(**node["inputs"])["result"][0])[
-                "dryRun"
-            ]
+        schema = instance.INPUT_TYPES()
+        inputs = node["inputs"]
+        self.assertEqual(
+            inputs.keys(), schema["required"].keys() | schema["optional"].keys()
         )
-        with self.assertRaises(ValueError):
-            instance.compare_migration("boat", 8, True)
-        with patch.dict(
-            os.environ,
-            {
-                "BEATAPI_REQUEST_ID": opts["request_id"],
-                "BEATAPI_API_KEY": "offline-marker",
-            },
+        self.assertIs(inputs["approve_beta_paid"], False)
+        self.assertEqual(inputs["beta_request_id"], "")
+        text, url = getattr(instance, instance.FUNCTION)(**inputs)["result"]
+        self.assertEqual(json.loads(text), c.plan(inputs["prompt"]))
+        self.assertEqual(url, "")
+        self.conn.request.assert_not_called()
+
+    def test_references(self):
+        run = mod.BeatMagiBeta().run
+        for raw in (
+            "{",
+            "null",
+            "[]",
+            '{"api_key":"secret"}',
+            '{"confirm_beta_paid":true}',
+            '{"reference_images":[]}',
+            '{"reference_images":[],"reference_images":["https://example.org"]}',
         ):
-            self.conn.getresponse.return_value = response(201, done)
-            self.assertEqual(
-                json.loads(
-                    instance.compare_migration("boat", 8, True, opts["request_id"])[
-                        "result"
-                    ][0]
-                )["baseline"]["task"]["url"],
-                done["data"]["output"]["url"],
-            )
+            with self.assertRaises(c.MagiError):
+                run("boat", references_json=raw)
+        refs = {"reference_images": ["https://example.com/boat.png"]}
+        result = run("boat", references_json=json.dumps(refs))["result"]
+        self.assertEqual(json.loads(result[0]), c.plan("boat", **refs))
+        self.conn.request.assert_not_called()
+
+    def test_host_permit(self):
+        run = mod.BeatMagiBeta().run
+        permit = opts["request_id"]
+        with patch.dict(os.environ, {}, clear=True):
+            for key, host, graph in [
+                ("", permit, permit),
+                (" ", permit, permit),
+                ("key", "", ""),
+                ("key", "other", permit),
+                ("key", "bad", "bad"),
+            ]:
+                os.environ.update(BEATAPI_API_KEY=key, BEATAPI_BETA_REQUEST_ID=host)
+                with self.assertRaises(c.MagiError):
+                    run("boat", approve_beta_paid=True, beta_request_id=graph)
+            self.conn.request.assert_not_called()
+
+    def test_permit_consumed_even_on_conflict(self):
+        for status in (201, 409):
+            permit = f"offline-permit-{status}"
+            env = dict(BEATAPI_API_KEY=opts["api_key"], BEATAPI_BETA_REQUEST_ID=permit)
+            kwargs = dict(approve_beta_paid=True, beta_request_id=permit)
+            with patch.dict(os.environ, env):
+                self.conn.reset_mock()
+                self.conn.getresponse.return_value = response(status, done)
+                with self.assertRaises(c.MagiError):
+                    mod.BeatMagiBeta().run("", **kwargs)
+                if status == 201:
+                    text, url = mod.BeatMagiBeta().run("boat", **kwargs)["result"]
+                    self.assertEqual(url, json.loads(text)["task"]["urls"][0])
+                    self.assertNotIn(opts["api_key"], text)
+                else:
+                    with self.assertRaisesRegex(c.MagiError, "409"):
+                        mod.BeatMagiBeta().run("boat", **kwargs)
+                with self.assertRaisesRegex(c.MagiError, "unused"):
+                    mod.BeatMagiBeta().run("boat", **kwargs)
+                self.conn.request.assert_called_once()
 
 
 class DeadlineTests(unittest.TestCase):
@@ -254,7 +345,7 @@ class DeadlineTests(unittest.TestCase):
             start = time.monotonic()
             try:
                 with self.assertRaisesRegex(c.MagiError, "Request time limit"):
-                    c.compare("boat", **opts)
+                    c.generate("boat", **opts)
                 self.assertLess(time.monotonic() - start, 0.8)
             finally:
                 release.set()
