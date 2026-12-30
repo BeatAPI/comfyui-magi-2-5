@@ -1,11 +1,13 @@
 {
   "1": {
-    "class_type": "BeatMagiMigration",
+    "class_type": "BeatMagiBeta",
     "inputs": {
-      "prompt": "Paper boat under a stone bridge, rain falling.",
-      "baseline_seconds": 8,
-      "approve_paid_baseline": false,
-      "request_id": ""
+      "prompt": "Track a paper boat under a stone bridge. Rain taps the water.",
+      "duration": 5,
+      "aspect_ratio": "16:9",
+      "approve_beta_paid": false,
+      "beta_request_id": "",
+      "references_json": "{}"
     }
   }
 }

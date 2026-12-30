@@ -1,43 +1,85 @@
-"""MAGI-2.5 migration planner with an optional MAGI-2 baseline."""
+"""[INPUT]: 标准库校验视频参数并发送 HTTPS 请求。
+[OUTPUT]: plan 离线预览，generate 单次提交，poll 只读查询。
+[POS]: 节点与视频任务接口之间的无依赖客户端。
+[PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+"""
 
 import http.client
+import ipaddress
 import json
 import re
 import socket
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from contextlib import suppress
 from threading import Thread
 from urllib.parse import urlsplit
 
-MODEL = "magi-2"
+MODEL = "magi-2.5-beta"
+API_HOST = "api.beatapi.io"
+ASPECT_RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
 
 
 class MagiError(RuntimeError):
     """Public, sanitized diagnostic."""
 
 
-def _report(baseline, dry_run, brief=None):
-    result = dict(
-        target=dict(
-            name="MAGI-2.5",
-            status="coming_soon",
-            verifyBeforeMigration=[
-                "model ID",
-                "input schema",
-                "price",
-                "task lifecycle",
-            ],
-        ),
-        baseline=dict(model=MODEL, **baseline),
-        dryRun=dry_run,
-    )
-    if brief is not None:
-        result["brief"] = brief
-    return result
+REFERENCE_LIMITS = {
+    "reference_images": 10,
+    "reference_videos": 5,
+    "reference_audios": 5,
+}
 
 
-def plan(prompt: str, duration: int = 8) -> dict:
+def _public_host(host):
+    if not host or "%" in host:
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        name = host.removesuffix(".").encode("idna").decode("ascii").lower()
+        labels = name.split(".")
+        return (
+            len(name) <= 253
+            and len(labels) > 1
+            and labels[-1] not in {"local", "localhost", "internal", "lan"}
+            and re.fullmatch(r"[a-z][a-z0-9-]*", labels[-1])
+            and all(
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", x) for x in labels
+            )
+        )
+    return address.is_global and not address.is_multicast
+
+
+def _https(url):
+    if (
+        not isinstance(url, str)
+        or not re.fullmatch(r"https://[^\s\\/?#@]+(?:[/?#][^\s\\]*)?", url)
+        or re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", url)
+    ):
+        return False
+    try:
+        parts = urlsplit(url)
+        return bool(
+            _public_host(parts.hostname)
+            and not parts.netloc.endswith(":")
+            and not parts.username
+            and not parts.password
+            and parts.port != 0
+        )
+    except ValueError:
+        return False
+
+
+def plan(
+    prompt: str,
+    duration: int = 5,
+    *,
+    aspect_ratio="16:9",
+    resolution="1080p",
+    generate_audio=True,
+    **refs,
+) -> dict:
     if (
         not isinstance(prompt, str)
         or not prompt.strip()
@@ -47,15 +89,34 @@ def plan(prompt: str, duration: int = 8) -> dict:
         raise MagiError("Enter 1 to 15000 valid characters")
     if type(duration) is not int or not 4 <= duration <= 30:
         raise MagiError("Use 4 to 30 whole seconds")
+    if (
+        aspect_ratio not in ASPECT_RATIOS
+        or resolution != "1080p"
+        or generate_audio is not True
+    ):
+        raise MagiError("Invalid MAGI-2.5 video settings")
     payload = dict(
         model=MODEL,
         prompt=prompt,
         duration=duration,
-        resolution="1080p",
-        aspect_ratio="16:9",
+        aspect_ratio=aspect_ratio,
+        resolution=resolution,
         generate_audio=True,
     )
-    return _report(dict(request=payload), True, prompt)
+    if refs.keys() - REFERENCE_LIMITS.keys():
+        raise MagiError("Unsupported MAGI-2.5 parameters")
+    for field, limit in REFERENCE_LIMITS.items():
+        if field not in refs:
+            continue
+        items = refs[field]
+        if (
+            type(items) is not list
+            or not 1 <= len(items) <= limit
+            or not all(_https(x) for x in items)
+        ):
+            raise MagiError(f"Invalid {field}")
+        payload[field] = items.copy()
+    return dict(dryRun=True, request=payload)
 
 
 def _valid_id(value):
@@ -78,19 +139,21 @@ def _parse(body, expected):
         raise MagiError("Task failed")
     if state == "succeeded":
         out = t.get("output")
-        url = out.get("url") if isinstance(out, dict) else None
-        if isinstance(url, str) and re.fullmatch(r"https://[^\s\\]+", url):
-            try:
-                parsed = urlsplit(url)
-                if (
-                    parsed.hostname
-                    and not parsed.username
-                    and not parsed.password
-                    and parsed.port != 0
-                ):
-                    return dict(id=t["id"], status=state, url=url)
-            except ValueError:
-                pass
+        if isinstance(out, dict):
+            media = out.get("media")
+            urls = (
+                [out.get("url")]
+                if "media" not in out
+                else [
+                    m.get("url")
+                    for m in media
+                    if isinstance(m, dict) and m.get("type") == "video"
+                ]
+                if isinstance(media, list)
+                else []
+            )
+            if urls and all(_https(u) for u in urls):
+                return dict(id=t["id"], status=state, url=urls[0], urls=urls)
         raise MagiError("Missing secure video URL")
     if state not in ("queued", "processing"):
         raise MagiError("Unexpected video status")
@@ -103,9 +166,13 @@ def _parse(body, expected):
 _REQUEST_SECONDS = 20
 
 
-def _request(key, task_id=None, payload=None, nonce=None, *, deadline=None):
-    if not isinstance(key, str) or not re.fullmatch(r"\S+", key):
+def validate_key(key):
+    if not isinstance(key, str) or not re.fullmatch(r"[!-~]+", key):
         raise MagiError("Set a BeatAPI credential")
+
+
+def _request(key, task_id=None, payload=None, nonce=None, *, deadline=None):
+    validate_key(key)
     end = time.monotonic() + _REQUEST_SECONDS
     if deadline is not None:
         end = min(end, deadline)
@@ -128,7 +195,7 @@ def _request(key, task_id=None, payload=None, nonce=None, *, deadline=None):
 
     def exchange():
         nonlocal sock
-        conn = http.client.HTTPSConnection("api.beatapi.io", timeout=remaining())
+        conn = http.client.HTTPSConnection(API_HOST, timeout=remaining())
         headers = {"Authorization": "Bearer " + key}
         try:
             conn.connect()
@@ -173,7 +240,7 @@ def _request(key, task_id=None, payload=None, nonce=None, *, deadline=None):
         task = result.result(timeout=remaining())
         remaining()
         return task
-    except TimeoutError:
+    except (TimeoutError, FutureTimeout):
         # Interrupt an in-flight header/body read. The worker owns final close.
         if sock is not None:
             with suppress(OSError):
@@ -188,8 +255,8 @@ def _request(key, task_id=None, payload=None, nonce=None, *, deadline=None):
 
 
 def poll(task_id: str, *, api_key: str, initial_delay: int = 0) -> dict:
-    """Resume a migration baseline with GET only."""
-    return _report(dict(task=_wait(task_id, api_key, initial_delay)), False)
+    """Read a MAGI-2.5 task with GET only."""
+    return dict(dryRun=False, task=_wait(task_id, api_key, initial_delay))
 
 
 def _wait(task_id, api_key, initial_delay):
@@ -215,30 +282,35 @@ def _wait(task_id, api_key, initial_delay):
             delay = t["delay"]
         raise MagiError("Polling limit reached")
     except MagiError as err:
-        raise MagiError(f"{task_id} — {err}") from None
+        raise MagiError(f"{task_id}: {err}") from None
 
 
-def compare(
-    prompt: str,
-    duration: int = 8,
-    *,
-    api_key=None,
-    request_id=None,
-    confirm_paid=False,
-    wait=True,
-) -> dict:
-    """Plan a migration. Only explicit confirmation sends the baseline request."""
-    draft = plan(prompt, duration)
-    if confirm_paid is not True:
-        return draft
-    payload = draft["baseline"]["request"]
+def validate_permit(request_id):
     if not isinstance(request_id, str) or not re.fullmatch(
         r"[A-Za-z0-9_-]{16,80}", request_id
     ):
         raise MagiError(
             "Provide a unique request ID (16 to 80 letters, digits, - or _)"
         )
+
+
+def generate(
+    prompt: str,
+    duration: int = 5,
+    *,
+    api_key=None,
+    request_id=None,
+    confirm_beta_paid=False,
+    wait=True,
+    **inputs,
+) -> dict:
+    """Only explicit MAGI-2.5 approval sends a request."""
+    draft = plan(prompt, duration, **inputs)
+    if confirm_beta_paid is not True:
+        return draft
+    payload = draft["request"]
+    validate_permit(request_id)
     t = _request(api_key, payload=payload, nonce=request_id)
     if t["status"] != "succeeded" and wait is not False:
         t = _wait(t["id"], api_key, t["delay"])
-    return _report(dict(task=t), False, prompt)
+    return dict(dryRun=False, task=t)

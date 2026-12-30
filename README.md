@@ -1,36 +1,73 @@
-# MAGI-2.5 API migration | ComfyUI custom node
+# MAGI-2.5 ComfyUI Custom Node
 
-[BeatAPI overview](https://beatapi.io/magi-2-5-api) · **[Beta API docs](https://beatapi.io/docs/api-reference/video-api/magi-2-5-beta)** | Earlier coverage · [GitBook](https://beatapi.gitbook.io/beatapi/model-guides/magi-2-5-api-guide) · [Spotify EP18](https://open.spotify.com/episode/4Ocvc2pnZ9D3D5NZxC58st) · [Zenodo preprint](https://zenodo.org/records/25748790)
+MAGI-2.5 is Sand.ai's 1080p synced-audio video generation model (released December 28, 2026) for 4–30 second clips, `@video1` remakes, and shot extensions.
+The ComfyUI custom node provides a local request preview and a video URL after approved generation for the [MAGI-2.5 API](https://beatapi.io/magi-2-5-api), following the [MAGI-2.5 API documentation](https://beatapi.io/docs/api-reference/video-api/magi-2-5-beta).
 
-Check migration requirements offline in your ComfyUI graph. **This tool cannot submit MAGI-2.5 Beta jobs.** Approve a paid comparison only if you want a MAGI-2 baseline.
+[MAGI-2.5 video examples and prompts](https://beatapi.io/magi-2-5-prompts) · [API pricing](https://beatapi.io/pricing)
 
-![MAGI-2.5 migration checklist for ComfyUI custom node](cover.png)
+![MAGI-2.5 ComfyUI Custom Node](cover.png)
 
-## Build a migration report in ComfyUI
+## MAGI-2.5 API specs
 
-Copy this checkout to `ComfyUI/custom_nodes/comfyui-magi-2-5`. Check that `__init__.py` sits directly inside the directory. Restart ComfyUI. The node uses Python 3.10+ and the standard library.
+| Setting | Value |
+| --- | --- |
+| Model ID | `magi-2.5-beta` |
+| Duration | 4–30 whole seconds (default 5) |
+| Resolution | 1080p |
+| Aspect ratios | 16:9 (default), 9:16, 1:1, 4:3, 3:4, 21:9 |
+| Synced audio | Always on, included at no extra cost |
+| Multimodal references | Up to 10 images, 5 videos and 5 audio clips at no extra cost |
+| Pricing | $1.20 per clip for any supported duration (December 2026) |
+| Failed-job refund | Automatic 100% refund for failed or moderation-blocked jobs |
 
-Add **BeatAPI MAGI-2.5 Migration** from **BeatAPI → video**. Leave `approve_paid_baseline` off, connect `migration_report` to a text display and queue one graph. Both sides appear in the same JSON string. The `baseline_seconds` setting applies only to the reference side. `examples/prompt.json` uses the ComfyUI queue API format, separate from the visual editor format.
+The `magi-2.5-beta` model accepts 1–15,000 prompt characters. Setting `generate_audio: false` returns HTTP 400. Use the [MAGI-2 API](https://beatapi.io/magi-2-api) for silent clips or fixed start and end frames.
 
-To add a paid reference to the report, start a trusted local host with BEATAPI_API_KEY and a fresh UUID in BEATAPI_REQUEST_ID. Enter that UUID in `request_id`, enable approval and queue one item. Approval persists until cleared. Disable it, clear the UUID, remove the host permit and restart before sharing or reusing the graph. A paid result includes a private URL in the JSON output.
+## Install in ComfyUI
 
-## Read the migration report
+Clone version 0.2.0 into `ComfyUI/custom_nodes/comfyui-magi-2-5`. The node uses Python 3.10+ and the standard library only. Restart ComfyUI and select **BeatAPI/video → MAGI-2.5 Video**.
 
-Use the same shot brief to decide what you can carry forward. For a paper boat passing under an arch, record whether it stays in frame and whether the rain sound matches the scene. Keep those observations with your brief for a future comparison. No MAGI-2.5 output has been measured here.
+## Preview a workflow offline
 
-| Check on 2026-12-29 | MAGI-2.5 target | MAGI-2 baseline |
-| --- | --- | --- |
-| Role in this planner | Migration checklist | Optional paid comparison |
-| Request | Verify the current request fields before migration | This planner uses text, 4–30 whole seconds, 16:9, 1080p and synchronized audio |
-| Price | Check current pricing for the selected version | $0.64 for eight seconds at the listed rate |
-| Result | No submission, task or video | Optional paid task with a private URL on success |
+Use [examples/prompt.json](examples/prompt.json) as the API prompt object, not a canvas export. In the editor, add `BeatMagiBeta`, set the prompt, duration and aspect ratio, leave `approve_beta_paid: false` and keep `beta_request_id` empty. Queue once without credentials.
 
-The planner uses a fixed `target.status` value. It does not check service availability. Use `target.verifyBeforeMigration` as a checklist. Only `baseline.request` contains a request body. For a paid comparison, `baseline.task` contains the task state instead. Never assume the target will accept the same fields. Recheck the official contract and pricing before using either side.
+The `result_json` output contains `dryRun: true` and `request.model: "magi-2.5-beta"`. The `video_url` output stays empty until a paid task succeeds.
 
-[Self-hosting cost study · replication files (v2026.12.1)](https://github.com/BeatAPI/open-weight-video-api-economics-benchmark/releases/tag/v2026.12.1) · [BeatAPI gallery](https://beatapi.io/magi-2-5-prompts)
+## Set `references_json`
 
-## Avoid duplicate charges
+Use `{}` for text alone. For a remake, try “Keep the camera movement from @video1, match the lighting in @image1 and time the cut to @audio1.” Replace the sample URLs with public HTTPS files you have permission to use.
 
-A paid comparison submits one baseline request. Use a fresh UUID for each separately approved job. Within 24 hours, the same idempotency key and byte-identical request can replay a successful response. On an interrupted submission or HTTP 409, check task history before doing anything else. On HTTP 401 check the credential, on 402 check the balance, and on 429 wait before checking again.
+```json
+{
+  "reference_images": ["https://media.example.com/light.webp"],
+  "reference_videos": ["https://media.example.com/motion.mp4"],
+  "reference_audios": ["https://media.example.com/cue.wav"]
+}
+```
 
-Polling follows the server delay, with an eight-second fallback, up to 60 reads or ten minutes. Each request has a 20-second limit. Failure or an unexpected response stops the client. A local timeout does not cancel a submitted job. Protect the brief, task ID, key and output URL. The client never downloads the video.
+Reference numbers start at 1 within each array. Each video or audio file must last 2–30 seconds, with separate 30-second totals for video and audio. Offline planning cannot verify file access or runtime.
+
+## Approve one paid clip
+
+1. Review the draft and current [API pricing](https://beatapi.io/pricing) with the payer. Use a trusted, private ComfyUI host.
+2. After explicit approval, supply `BEATAPI_API_KEY` and a fresh UUID in `BEATAPI_BETA_REQUEST_ID` through the host environment. Never put the API key in a graph.
+3. Set `beta_request_id` to the matching UUID, enable `approve_beta_paid` and queue once. The host consumes the permit before submitting, even if delivery fails. The process-local lock does not span workers or restarts. Remove the permit before restarting and clear approval and the ID before exporting.
+4. Read `task.urls[0]` from `result_json` or use `video_url` directly. Recover a known task with `client.poll(task_id, api_key=key, initial_delay=8)`, not another paid queue.
+
+After HTTP 409, timeout or uncertain delivery, check task history. Never resubmit automatically. A local timeout does not cancel a remote task. Polling uses `GET /v1/tasks/{task_id}` with an eight-second default interval for pending jobs, at most 60 reads in ten minutes and a 20-second request limit.
+
+Keep keys, prompts, IDs and media links private. Generated URLs last at least 72 hours. Save the MP4 to your own storage.
+
+## Upgrade from 0.1.0 to 0.2.0
+
+Remove `BeatMagiMigration` from old graphs. Add `BeatMagiBeta` and reconnect the two string outputs instead of `migration_report`. Preview the new request before approving a clip.
+
+## Companion MAGI-2.5 repositories
+
+| Repository | Use |
+| --- | --- |
+| [magi-2-5-api](https://github.com/BeatAPI/magi-2-5-api) | Python and TypeScript SDK |
+| [magi-2-5-mcp](https://github.com/BeatAPI/magi-2-5-mcp) | MCP tools over stdio |
+| [n8n-nodes-magi-2-5](https://github.com/BeatAPI/n8n-nodes-magi-2-5) | Manual n8n workflow |
+| [comfyui-magi-2-5](https://github.com/BeatAPI/comfyui-magi-2-5) | ComfyUI workflow node |
+| [awesome-magi-2-5-prompts](https://github.com/BeatAPI/awesome-magi-2-5-prompts) | 1080p examples and bilingual prompts |
+| [open-weight video API economics benchmark](https://github.com/BeatAPI/open-weight-video-api-economics-benchmark) | Self-hosting cost comparisons |
